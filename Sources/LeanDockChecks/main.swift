@@ -15,6 +15,78 @@ func quotaLine(_ used: Double, timestamp: String = "2026-10-25T10:00:00Z") throw
     data.append(10); return data
 }
 func report(_ code: UInt8, _ down: Bool) -> Data { Data([0x41,0x43,0x4b,0,0,0x4f,0x4b,0,0,code,down ? 1 : 0]) }
+
+func checkCodexStatus(in temp: URL) throws {
+    let historyURL = temp.appendingPathComponent("history.sqlite")
+    let stateURL = temp.appendingPathComponent("state_5.sqlite")
+    var history: OpaquePointer?, state: OpaquePointer?
+    defer { sqlite3_close(history); sqlite3_close(state) }
+    func status(_ open: Set<String>?) -> MetricValue {
+        CodexStatusReader.read(database: historyURL, openRollouts: { open })
+    }
+    let ready = MetricValue("Codex\n就绪")
+    let unavailable = MetricValue("Codex\n不可用", "fixed")
+    try require(status([]) == unavailable, "Missing Codex history remains unavailable")
+
+    try require(sqlite3_open(historyURL.path, &history) == SQLITE_OK, "Open Codex history fixture")
+    let historySchema = """
+    CREATE TABLE thread_turns(thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, completed_at INTEGER);
+    CREATE UNIQUE INDEX idx_thread_turns_page ON thread_turns(thread_id, rollout_ordinal);
+    CREATE TABLE thread_items(thread_id TEXT, turn_id TEXT, item_type TEXT, rollout_ordinal INTEGER, item_json TEXT);
+    """
+    try require(sqlite3_exec(history, historySchema, nil, nil, nil) == SQLITE_OK, "Create Codex history fixture")
+    try require(status([]) == unavailable, "Missing Codex session database remains unavailable")
+    try require(sqlite3_open(stateURL.path, &state) == SQLITE_OK, "Open Codex state fixture")
+    let alias = "00000000-0000-4000-8000-000000000001"
+    let resumed = "/sessions/resumed_\(alias).jsonl"
+    let states = """
+    CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);
+    INSERT INTO threads VALUES
+      ('first', '/sessions/first.jsonl', 0),
+      ('resumed', '\(resumed)', 0),
+      ('third', '/sessions/third.jsonl', 0),
+      ('idle', '/sessions/idle.jsonl', 0),
+      ('archived', '/sessions/archived.jsonl', 1),
+      ('stale', '/sessions/stale.jsonl', 0),
+      ('ended', '/sessions/ended.jsonl', 0);
+    """
+    try require(sqlite3_exec(state, states, nil, nil, nil) == SQLITE_OK, "Create Codex state fixture")
+
+    let first: Set = ["/sessions/first.jsonl"]
+    let parallel = first.union([resumed, "/sessions/third.jsonl"])
+    let idle: Set = ["/sessions/idle.jsonl", "/sessions/archived.jsonl", "/sessions/ended.jsonl"]
+    try require(status(parallel) == ready, "Open rollouts without turns are ready")
+    let turns = """
+    INSERT INTO thread_turns VALUES
+      ('first', 'previous', 1, 'running', NULL),
+      ('first', 'current', 8, 'inProgress', NULL),
+      ('resumed', 'old-id-turn', 40, 'running', NULL),
+      ('\(alias)', 'current', 1, 'in_progress', NULL),
+      ('third', 'current', 1, 'running', NULL),
+      ('idle', 'old', 1, 'inProgress', NULL),
+      ('idle', 'current', 10, 'completed', 1),
+      ('archived', 'current', 1, 'running', NULL),
+      ('stale', 'current', 1, 'running', NULL),
+      ('ended', 'current', 1, 'running', 1);
+    """
+    try require(sqlite3_exec(history, turns, nil, nil, nil) == SQLITE_OK, "Insert Codex turn fixtures")
+    try require(status(idle) == ready, "Exclude earlier turns, archived sessions and turns with an end time")
+    try require(status(first.union(idle)) == .init("Codex\n忙 1"), "Count the latest unfinished turn once per session")
+    try require(status(parallel.union(idle)) == .init("Codex\n忙 3"), "Count three parallel sessions, including a rollout with a new ID")
+    try require(status([]) == ready, "Unfinished rows disappear from the count when Codex closes the rollout")
+    try require(status(["/elsewhere/first.jsonl"]) == ready, "A different rollout with the same filename is not live")
+    try require(status(nil) == unavailable, "A failed process snapshot is unavailable")
+
+    let finalAnswer = """
+    INSERT INTO thread_items VALUES ('\(alias)', 'current', 'agentMessage', 2, '{"phase":"final_answer"}');
+    """
+    try require(sqlite3_exec(history, finalAnswer, nil, nil, nil) == SQLITE_OK, "Insert Codex waiting message")
+    try require(status(parallel) == .init("Codex\n待确认 1", "attention"), "Waiting in a live turn takes precedence over other active turns")
+    let completed = "INSERT INTO thread_turns VALUES ('\(alias)', 'finished', 12, 'completed', 1);"
+    try require(sqlite3_exec(history, completed, nil, nil, nil) == SQLITE_OK, "Complete latest Codex rollout turn")
+    try require(status([resumed]) == ready, "The old thread ID cannot keep a completed rollout busy")
+}
+
 func run() throws {
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent("LeanDockChecks-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -79,16 +151,7 @@ func run() throws {
                              weeklyResetsAt: Date(timeIntervalSince1970: 86_400)).metric(now: Date(timeIntervalSince1970: 0))
     try require(metric.text == "周 92%\n1天0时 重置", "Weekly quota and reset countdown")
 
-    let database = temp.appendingPathComponent("history.sqlite")
-    var db: OpaquePointer?; sqlite3_open(database.path, &db); defer { sqlite3_close(db) }
-    let schema = "CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT); CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_type TEXT,rollout_ordinal INTEGER,item_json TEXT);"
-    try require(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK, "SQLite fixture created")
-    try require(CodexStatusReader.read(database: database).text == "Codex\n就绪", "No active turn is ready")
-    sqlite3_exec(db, "INSERT INTO thread_turns VALUES('a','b','running');", nil, nil, nil)
-    try require(CodexStatusReader.read(database: database).text == "Codex\n忙 1", "Running Codex turn")
-    sqlite3_exec(db, "INSERT INTO thread_items VALUES('a','b','agentMessage',1,'{\"phase\":\"final_answer\"}');", nil, nil, nil)
-    try require(CodexStatusReader.read(database: database).text == "Codex\n待确认 1", "Waiting takes precedence")
-    try require(CodexStatusReader.read(database: temp.appendingPathComponent("absent")).text == "Codex\n不可用", "Unavailable status is not incorrectly ready")
+    try checkCodexStatus(in: temp)
 
     var legacy = AppConfiguration.standard
     legacy.restoreVendorOnQuit = true; legacy.connectOnLaunch = false

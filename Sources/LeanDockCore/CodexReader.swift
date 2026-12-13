@@ -1,4 +1,5 @@
 import CPlatform
+import Darwin
 import Foundation
 
 /// Holds at most one bounded, incomplete JSONL record, never a whole log file.
@@ -168,32 +169,125 @@ public final class CodexUsageReader {
 
 public enum CodexStatusReader {
     public static func read(database: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/thread_history_1.sqlite")) -> MetricValue {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            if db != nil { sqlite3_close(db) }; return .init("Codex\n不可用", "fixed")
+        read(database: database, openRollouts: liveRolloutPaths)
+    }
+
+    package static func read(database: URL, openRollouts: () -> Set<String>?) -> MetricValue {
+        let unavailable = MetricValue("Codex\n不可用", "fixed")
+        guard let history = openReadOnly(database) else { return unavailable }
+        defer { sqlite3_close(history) }
+        let stateURL = database.deletingLastPathComponent().appendingPathComponent("state_5.sqlite")
+        guard let state = openReadOnly(stateURL) else { return unavailable }
+        defer { sqlite3_close(state) }
+
+        var threads: OpaquePointer?
+        guard sqlite3_prepare_v2(state, "SELECT id, rollout_path FROM threads WHERE archived = 0", -1, &threads, nil) == SQLITE_OK else {
+            return unavailable
         }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 200)
+        defer { sqlite3_finalize(threads) }
+
+        // Choose the latest turn before checking its status, so unfinished rows from older turns are ignored.
         let sql = """
         SELECT (SELECT item_json FROM thread_items i WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id
           AND i.item_type='agentMessage' ORDER BY rollout_ordinal DESC LIMIT 1)
-        FROM thread_turns t WHERE lower(t.status) IN ('inprogress','in_progress','running')
+        FROM (
+          SELECT thread_id, turn_id, status, completed_at FROM thread_turns
+          WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
+        ) t WHERE lower(t.status) IN ('inprogress','in_progress','running') AND t.completed_at IS NULL
         """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return .init("Codex\n不可用", "fixed") }
-        defer { sqlite3_finalize(statement) }
+        var latestTurn: OpaquePointer?
+        guard sqlite3_prepare_v2(history, sql, -1, &latestTurn, nil) == SQLITE_OK else { return unavailable }
+        defer { sqlite3_finalize(latestTurn) }
+        guard let live = openRollouts() else { return unavailable }
+        let liveFilenames = Set(live.map { ($0 as NSString).lastPathComponent })
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+        var countedPaths = Set<String>()
         var running = 0, waiting = 0
         while true {
-            let result = sqlite3_step(statement)
-            if result == SQLITE_DONE { break }
-            guard result == SQLITE_ROW else { return .init("Codex\n不可用", "fixed") }
+            let threadResult = sqlite3_step(threads)
+            if threadResult == SQLITE_DONE { break }
+            guard threadResult == SQLITE_ROW,
+                  let id = sqlite3_column_text(threads, 0),
+                  let path = sqlite3_column_text(threads, 1) else { return unavailable }
+            let rollout = String(cString: path)
+            let filename = (rollout as NSString).lastPathComponent
+            guard liveFilenames.contains(filename) else { continue }
+            let openPath = live.contains(rollout) ? rollout : URL(fileURLWithPath: rollout).resolvingSymlinksInPath().path
+            guard live.contains(openPath), countedPaths.insert(openPath).inserted else { continue }
+
+            // After a rollout changes IDs the previous history stays indexed under the original thread ID.
+            let stem = filename.dropLast(".jsonl".count)
+            let suffix = stem.suffix(37)
+            let rolloutID = String(suffix.dropFirst())
+            let historyID = suffix.first == "_" && UUID(uuidString: rolloutID) != nil ? rolloutID : String(cString: id)
+            guard sqlite3_bind_text(latestTurn, 1, historyID, -1, transient) == SQLITE_OK else { return unavailable }
+            defer { sqlite3_reset(latestTurn) }
+            let turnResult = sqlite3_step(latestTurn)
+            if turnResult == SQLITE_DONE { continue }
+            guard turnResult == SQLITE_ROW else { return unavailable }
             running += 1
-            if let bytes = sqlite3_column_text(statement, 0),
-               let data = String(cString: bytes).data(using: .utf8),
-               let item = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               item["phase"] as? String == "final_answer" { waiting += 1 }
+            if let bytes = sqlite3_column_text(latestTurn, 0) {
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(latestTurn, 0)))
+                if let item = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   item["phase"] as? String == "final_answer" { waiting += 1 }
+            }
         }
         if waiting > 0 { return .init("Codex\n待确认 \(waiting)", "attention") }
         return .init(running > 0 ? "Codex\n忙 \(running)" : "Codex\n就绪")
+    }
+
+    private static func openReadOnly(_ url: URL) -> OpaquePointer? {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            return nil
+        }
+        sqlite3_busy_timeout(db, 200)
+        return db
+    }
+
+    private static func liveRolloutPaths() -> Set<String>? {
+        let user = geteuid()
+        let needed = proc_listpids(UInt32(PROC_UID_ONLY), user, nil, 0)
+        guard needed > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: Int(needed) / MemoryLayout<pid_t>.stride + 128)
+        let bytes = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_UID_ONLY), user, $0.baseAddress, Int32($0.count)) }
+        guard bytes > 0, Int(bytes) < pids.count * MemoryLayout<pid_t>.stride else { return nil }
+
+        var paths = Set<String>()
+        var name = [CChar](repeating: 0, count: 32)
+        for pid in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride) where pid > 0 {
+            let length = name.withUnsafeMutableBytes { proc_name(pid, $0.baseAddress, UInt32($0.count)) }
+            guard length > 0, String(cString: name) == "codex" else { continue }
+
+            // Only inspect open file descriptors for this user's Codex processes.
+            errno = 0
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            if needed <= 0 {
+                if errno == 0 || errno == ESRCH { continue }
+                return nil
+            }
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / MemoryLayout<proc_fdinfo>.stride + 32)
+            errno = 0
+            let bytes = fds.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+            if bytes <= 0 {
+                if errno == 0 || errno == ESRCH { continue }
+                return nil
+            }
+            guard Int(bytes) < fds.count * MemoryLayout<proc_fdinfo>.stride else { return nil }
+            for fd in fds.prefix(Int(bytes) / MemoryLayout<proc_fdinfo>.stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+                var info = vnode_fdinfowithpath()
+                let size = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout<vnode_fdinfowithpath>.size))
+                guard size == MemoryLayout<vnode_fdinfowithpath>.size else {
+                    if errno == EPERM || errno == EACCES { return nil }
+                    continue
+                }
+                guard info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
+                let path = withUnsafeBytes(of: &info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+                if path.hasSuffix(".jsonl") { paths.insert(path) }
+            }
+        }
+        return paths
     }
 }
